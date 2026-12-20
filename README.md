@@ -12,13 +12,15 @@ A transparent, user-controlled autofill helper for Safari on macOS. Save login c
 
 ### Smart form detection
 - Automatically detects login fields on the current page when you open the popup
-- Supports pages with extra fields beyond username and password
+- Detects and names up to 12 visible login fields using labels, ARIA metadata, autocomplete hints, names, and ids
+- Supports multi-field logins such as organization/account ID, username, and password without losing saved values when field order changes
 - Handles single-page app navigation (URL changes without a full reload)
 
 ### Auto-fill and auto-submit
-Filling and signing in are built in — there is nothing to configure:
+Filling is built in, with automatic submission configurable per site:
 - Saved credentials are filled automatically when a matching login page loads
-- The form is then submitted automatically, but only when a username and a password were both filled inside one and the same form
+- Automatic submission can be disabled per site so the filled form can be reviewed first
+- When enabled, the form is submitted only when a username and a password were both filled inside one and the same form
 - Applies saved rules immediately on open tabs without requiring a page reload
 - Retries with a short bounded backoff so late-rendering login forms still get filled
 
@@ -46,9 +48,13 @@ Password autofill is refused on plain-HTTP pages and on registration or password
 
 1. Open `AutoLogin.xcodeproj` in Xcode and build the project (**Cmd+R**)
 2. In Safari, go to **Settings → Extensions** and enable **AutoLogin**
-3. Grant the extension permission for the websites you want to use it on
+3. Open the toolbar popup on a login page. When you save, grant persistent access to that website so AutoLogin can run after refreshes
 4. Click the toolbar icon on a login page, enter your credentials, and tap **Save Credentials**
 
 ## Privacy
 
-Site rules stay in `browser.storage.local` on your Mac; passwords live in the macOS Keychain, keyed by opaque ids. AutoLogin does not sync, upload, or share your data. (The companion app keeps the sandbox network-client entitlement only because WKWebView requires it to render the onboarding page.)
+Site rules stay in `browser.storage.local` on your Mac; passwords live in the macOS Keychain, keyed by opaque ids. If Keychain storage is unavailable, saving fails instead of falling back to plaintext. AutoLogin requests persistent page access only for hostnames with saved rules and releases it when a rule is deleted. It does not sync, upload, or share your data. (The companion app keeps the sandbox network-client entitlement only because WKWebView requires it to render the onboarding page.)
+
+## Tests
+
+Run the JavaScript regression suite with `npm test`. The Xcode app and extension can be built from the command line with the `AutoLogin` scheme.

@@ -1,10 +1,11 @@
-const browserApi = globalThis.browser || globalThis.chrome;
+const browserApi = typeof browser !== 'undefined' ? browser : typeof chrome !== 'undefined' ? chrome : null;
 
 const fieldListEl = document.getElementById('fieldList');
 const addFieldButton = document.getElementById('addField');
 const saveButton = document.getElementById('save');
 const popupContextEl = document.getElementById('popupContext');
 const popupStatusEl = document.getElementById('popupStatus');
+const autoSubmitInput = document.getElementById('autoSubmit');
 
 let currentFields = [];
 let currentRule = null;
@@ -98,19 +99,60 @@ function normalizeFields(fields) {
 }
 
 function mergeDetectedFields(detectedFields, savedFields) {
-  const normalizedSaved = normalizeFields(savedFields);
-  const normalizedDetected = normalizeFields(detectedFields);
-  const preferred = normalizedDetected.length > normalizedSaved.length ? normalizedDetected : normalizedSaved;
-  const fallback = preferred === normalizedDetected ? normalizedSaved : normalizedDetected;
+  const normalizedDetected = Array.isArray(detectedFields) && detectedFields.length ? normalizeFields(detectedFields) : [];
+  const normalizedSaved = Array.isArray(savedFields) && savedFields.length ? normalizeFields(savedFields) : [];
 
-  return preferred.map((field, index) => ({
-    ...field,
-    value: fallback[index]?.value || field.value || '',
-    type: field.type === 'password' || fallback[index]?.type === 'password' ? 'password' : 'text',
-    meaning: field.meaning || fallback[index]?.meaning || (field.type === 'password' ? 'password' : `text-${index + 1}`),
-    position: field.position || fallback[index]?.position || '',
-    secretRef: field.secretRef || fallback[index]?.secretRef || ''
-  }));
+  if (!normalizedDetected.length) {
+    return normalizedSaved.length ? normalizedSaved : normalizeFields([]);
+  }
+
+  if (!normalizedSaved.length) {
+    return normalizedDetected;
+  }
+
+  const unusedSaved = [...normalizedSaved];
+  const exactMatches = normalizedDetected.map((detected) => {
+    const matchIndex = unusedSaved.findIndex(
+      (saved) =>
+        (saved.id && detected.id && saved.id === detected.id) ||
+        (saved.meaning && detected.meaning && saved.meaning === detected.meaning)
+    );
+    return matchIndex >= 0 ? unusedSaved.splice(matchIndex, 1)[0] : null;
+  });
+
+  const merged = normalizedDetected.map((detected, index) => {
+    let saved = exactMatches[index];
+
+    // Positional fallback is safe only when the form has the same number of
+    // fields. If a site adds a new leading field, assigning by position could
+    // put a username (or worse, a password reference) into the wrong input.
+    if (!saved && normalizedDetected.length === normalizedSaved.length) {
+      const fallbackIndex = unusedSaved.findIndex((candidate) => candidate.type === detected.type);
+      saved = fallbackIndex >= 0 ? unusedSaved.splice(fallbackIndex, 1)[0] : null;
+    }
+
+    return {
+      ...detected,
+      value: saved?.value || detected.value || '',
+      secretRef: saved?.secretRef || detected.secretRef || ''
+    };
+  });
+
+  // Keep configured fields that are temporarily absent on a multi-step page,
+  // but do not duplicate them when the current page added extra fields.
+  return normalizedDetected.length < normalizedSaved.length ? [...merged, ...unusedSaved] : merged;
+}
+
+function siteMatchPattern(hostname) {
+  return `*://${hostname}/*`;
+}
+
+async function requestPersistentSiteAccess(hostname) {
+  if (!browserApi.permissions?.request) {
+    return false;
+  }
+
+  return browserApi.permissions.request({ origins: [siteMatchPattern(hostname)] });
 }
 
 function createRevealButton(input) {
@@ -211,6 +253,7 @@ async function populateFromRule(hostname) {
   const [rule, detectedFields] = await Promise.all([loadRule(hostname), detectSiteFields()]);
   currentRule = rule;
   currentFields = mergeDetectedFields(detectedFields, rule?.fields);
+  autoSubmitInput.checked = rule?.autoSubmit !== false;
   renderContext(hostname, rule?.loginPagePath || '');
   renderFields();
 }
@@ -234,6 +277,13 @@ async function saveRule() {
       return;
     }
 
+    const permissionGranted = await requestPersistentSiteAccess(hostname);
+    if (!permissionGranted) {
+      setPopupStatus(`AutoLogin needs persistent access to ${hostname} to work after a refresh.`, true);
+      saveButton.disabled = false;
+      return;
+    }
+
     // Keep an existing login-page path; otherwise pin the current page when it
     // shows a password field, so autofill stays limited to the login page.
     const detectedFields = await detectSiteFields();
@@ -245,7 +295,8 @@ async function saveRule() {
       hostname,
       tabId,
       fields: collectFields(),
-      loginPagePath
+      loginPagePath,
+      autoSubmit: autoSubmitInput.checked
     });
 
     if (!response?.ok) {

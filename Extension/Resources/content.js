@@ -1,6 +1,19 @@
-const browserApi = globalThis.browser || globalThis.chrome;
+(() => {
+'use strict';
+
+// Safari can race a dynamically registered document_start script with an
+// activeTab injection from the popup. Keep a page-global sentinel and put all
+// lexical declarations inside this function so a second execution is a safe
+// no-op instead of a duplicate-variable SyntaxError.
+if (globalThis.__autoLoginContentLoaded) {
+  return;
+}
+globalThis.__autoLoginContentLoaded = true;
+
+const browserApi = typeof browser !== 'undefined' ? browser : typeof chrome !== 'undefined' ? chrome : null;
 const MAX_AUTOFILL_ATTEMPTS = 4;
 const AUTOFILL_RETRY_DELAYS = [120, 400, 1200];
+const MAX_DETECTED_FIELDS = 12;
 
 let cachedHostname = '';
 let cachedRule = null;
@@ -34,7 +47,12 @@ function looksLikeOtpField(field) {
   const name = (field?.name || '').toLowerCase();
   const id = (field?.id || '').toLowerCase();
   const autocomplete = (field?.autocomplete || '').toLowerCase();
-  return autocomplete.includes('one-time-code') || /otp|code|2fa|mfa/i.test(name + id);
+  const metadata = `${name} ${id}`;
+  return (
+    autocomplete.includes('one-time-code') ||
+    /(?:^|[_\-\s])(otp|2fa|mfa)(?:code|token|$|[_\-\s])/.test(metadata) ||
+    /one[_\-\s]?time|verification[_\-\s]?(code|token)|authenticator[_\-\s]?(code|token)/.test(metadata)
+  );
 }
 
 function isVisibleField(field) {
@@ -79,20 +97,41 @@ function normalizeText(value) {
     .trim();
 }
 
+function humanizeFieldToken(value) {
+  return String(value || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_\-.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getAriaLabelledByText(field) {
+  const ids = String(field.getAttribute('aria-labelledby') || '')
+    .split(/\s+/)
+    .filter(Boolean);
+
+  return ids
+    .map((id) => document.getElementById(id)?.textContent || '')
+    .join(' ')
+    .trim();
+}
+
 function inferFieldLabel(field, index) {
-  const labelFromFor = field.id ? document.querySelector(`label[for="${CSS.escape(field.id)}"]`)?.textContent : '';
+  const escapedId = field.id && globalThis.CSS?.escape ? CSS.escape(field.id) : field.id;
+  const labelFromFor = escapedId ? document.querySelector(`label[for="${escapedId}"]`)?.textContent : '';
   const wrapperLabel = field.closest('label')?.textContent || '';
   const ariaLabel = field.getAttribute('aria-label') || '';
+  const ariaLabelledBy = getAriaLabelledByText(field);
   const placeholder = field.getAttribute('placeholder') || '';
   const autocomplete = field.getAttribute('autocomplete') || '';
   const name = field.getAttribute('name') || '';
   const id = field.getAttribute('id') || '';
-  const text = [labelFromFor, wrapperLabel, ariaLabel, placeholder, autocomplete, name, id]
-    .map((value) => (value || '').trim())
+  const text = [labelFromFor, wrapperLabel, ariaLabel, ariaLabelledBy, placeholder, autocomplete, name, id]
+    .map((value) => humanizeFieldToken(value))
     .find(Boolean);
 
   if (text) {
-    return text.replace(/\s+/g, ' ').trim();
+    return text.slice(0, 120);
   }
 
   return inferFieldType(field) === 'password' ? 'Password' : `Field ${index + 1}`;
@@ -110,12 +149,54 @@ function inferFieldMeaning(field, index) {
     return 'password';
   }
 
+  const autocompleteMeaning = {
+    username: 'username',
+    email: 'username',
+    tel: 'phone',
+    organization: 'organization',
+    'organization-title': 'organization-title',
+    'given-name': 'given-name',
+    'family-name': 'family-name',
+    'postal-code': 'postal-code',
+    country: 'country',
+    'country-name': 'country'
+  }[autocomplete];
+
+  if (autocompleteMeaning) {
+    return autocompleteMeaning;
+  }
+
   if (/identity|national id|student id|id number|תעודת זהות|מספר זהות|מספר מזהה/.test(haystack)) {
     return 'identity';
   }
 
   if (/email|e-mail|username|user name|login|שם משתמש|משתמש/.test(haystack)) {
     return 'username';
+  }
+
+  if (/tenant|workspace|organization|organisation|company|business|domain|חברה|ארגון/.test(haystack)) {
+    return 'organization';
+  }
+
+  if (/account|customer|member|employee|client|policy|חשבון|לקוח|עובד/.test(haystack)) {
+    return 'account';
+  }
+
+  if (/phone|mobile|telephone|טלפון|נייד/.test(haystack)) {
+    return 'phone';
+  }
+
+  if (/pin|passcode|access code|security code|קוד גישה/.test(haystack)) {
+    return 'access-code';
+  }
+
+  const stableToken = normalizeText(name || id || label)
+    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 64);
+
+  if (stableToken) {
+    return `custom:${stableToken}`;
   }
 
   return `text-${index + 1}`;
@@ -338,7 +419,7 @@ function findBestLoginFields() {
 }
 
 function detectLoginFields() {
-  return findBestLoginFields().slice(0, 4).map((field, index) => getFieldDescriptor(field, index));
+  return findBestLoginFields().slice(0, MAX_DETECTED_FIELDS).map((field, index) => getFieldDescriptor(field, index));
 }
 
 function findSubmitButton(scope) {
@@ -764,6 +845,26 @@ function tryAutoFill(rule, options = {}) {
     return { attempted: false, success: false };
   }
 
+  // A Keychain-backed password can be briefly unavailable while Safari wakes
+  // the background service worker and native extension after a page load. Do
+  // not treat the remaining non-secret fields as a complete autofill: retry
+  // the whole rule so the password is never silently omitted.
+  if (ruleNeedsSecretResolution(rule)) {
+    if (!manual) {
+      autofillAttemptCount += 1;
+      if (autofillAttemptCount >= MAX_AUTOFILL_ATTEMPTS) {
+        stopAutoFill();
+      }
+    }
+
+    return {
+      attempted: true,
+      success: false,
+      transient: true,
+      exhausted: !manual && autofillAttemptCount >= MAX_AUTOFILL_ATTEMPTS
+    };
+  }
+
   if (!manual && !shouldAttemptAutoFill(rule)) {
     return { attempted: false, success: false, skipped: true };
   }
@@ -816,10 +917,8 @@ function normalizeStoredRule(hostname, rule) {
     hostname,
     fields,
     loginPagePath: String(rule.loginPagePath || '').trim(),
-    // Auto-fill and auto-submit are built-in behavior, not user settings;
-    // older stored rules may still carry false here.
     autoFill: true,
-    autoSubmit: true
+    autoSubmit: rule.autoSubmit !== false
   };
 }
 
@@ -871,9 +970,22 @@ async function getCachedRule(hostname) {
     return cachedRulePromise;
   }
 
-  cachedHostname = hostname;
-  cachedRulePromise = loadRuleFromStorage(hostname).then((rule) => {
-    cachedRule = rule;
+  const requestedHostname = hostname.toLowerCase().trim();
+  cachedHostname = requestedHostname;
+  cachedRulePromise = loadRuleFromStorage(requestedHostname).then((rule) => {
+    if (cachedHostname !== requestedHostname) {
+      return rule;
+    }
+
+    if (ruleNeedsSecretResolution(rule)) {
+      // An empty Keychain response is often transient during startup. Keeping
+      // it cached would make every scheduled retry reuse the same empty rule.
+      cachedRule = null;
+      cachedRulePromise = null;
+    } else {
+      cachedRule = rule;
+    }
+
     return rule;
   });
 
@@ -1013,11 +1125,6 @@ function bootAutoFill() {
   lastAutoFillLocation = getLocationKey();
   installNavigationListeners();
   cachedHostname = window.location.hostname.toLowerCase().trim();
-  cachedRulePromise = loadRuleFromStorage(cachedHostname).then((rule) => {
-    cachedRule = rule;
-    return rule;
-  });
-
   requestToolbarIconRefresh();
 
   const start = () => beginAutoFillForCurrentPage();
@@ -1029,4 +1136,22 @@ function bootAutoFill() {
   }
 }
 
-bootAutoFill();
+if (globalThis.__AUTOLOGIN_TEST_MODE__) {
+  globalThis.__autoLoginTestHooks = {
+    detectLoginFields,
+    normalizeStoredRule,
+    tryAutoFill,
+    getCachedRule,
+    looksLikeOtpField,
+    onLocationMaybeChanged,
+    getAutoFillState: () => ({ autofillAttemptCount, autofillStopped, lastAutoFillLocation }),
+    setAutoFillState: (state) => {
+      autofillAttemptCount = state.autofillAttemptCount;
+      autofillStopped = state.autofillStopped;
+      lastAutoFillLocation = state.lastAutoFillLocation;
+    }
+  };
+} else {
+  bootAutoFill();
+}
+})();

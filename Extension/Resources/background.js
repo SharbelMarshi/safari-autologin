@@ -1,10 +1,16 @@
-const browserApi = globalThis.browser || globalThis.chrome;
-const actionApi = browserApi.action || browserApi.browserAction;
+const browserApi = typeof browser !== 'undefined' ? browser : typeof chrome !== 'undefined' ? chrome : null;
+const actionApi = browserApi?.action || browserApi?.browserAction;
+
+if (!browserApi) {
+  throw new Error('AutoLogin could not access the Safari WebExtension API.');
+}
 const STORAGE_KEY = 'sites';
 const SCHEMA_VERSION_KEY = 'schemaVersion';
 const CURRENT_SCHEMA_VERSION = 2;
 const STORAGE_KEYS = [STORAGE_KEY, SCHEMA_VERSION_KEY];
 const NATIVE_APP_ID = 'Sharbel.AutoLogin.Extension';
+const CONTENT_SCRIPT_ID_PREFIX = 'autologin_site_';
+const injectedTabPromises = new Map();
 const ICON_ACTIVE = {
   18: 'images/toolbar-icon-18.png',
   36: 'images/toolbar-icon-36.png',
@@ -90,8 +96,7 @@ async function protectSecretFields(fields, previousFields) {
     if (await storeSecret(secretRef, field.value)) {
       protectedFields.push({ ...field, value: '', secretRef });
     } else {
-      // Keychain unavailable: fall back to plain extension storage.
-      protectedFields.push({ ...field, secretRef: '' });
+      throw new Error('The password could not be saved to the macOS Keychain. No credentials were stored.');
     }
   }
 
@@ -170,6 +175,143 @@ function normalizeHostname(hostname) {
   return (hostname || '').toLowerCase().trim();
 }
 
+function siteMatchPattern(hostname) {
+  return `*://${normalizeHostname(hostname)}/*`;
+}
+
+function siteContentScriptId(hostname) {
+  let hash = 2166136261;
+  for (const character of normalizeHostname(hostname)) {
+    hash ^= character.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+
+  const slug = normalizeHostname(hostname).replace(/[^a-z0-9]/g, '_').slice(0, 48) || 'site';
+  return `${CONTENT_SCRIPT_ID_PREFIX}${slug}_${(hash >>> 0).toString(36)}`;
+}
+
+async function hasSitePermission(hostname) {
+  if (!hostname || !browserApi.permissions?.contains) {
+    return false;
+  }
+
+  return browserApi.permissions.contains({ origins: [siteMatchPattern(hostname)] });
+}
+
+async function getRegisteredAutoLoginScripts() {
+  if (!browserApi.scripting?.getRegisteredContentScripts) {
+    return [];
+  }
+
+  const scripts = await browserApi.scripting.getRegisteredContentScripts();
+  return scripts.filter((script) => script.id?.startsWith(CONTENT_SCRIPT_ID_PREFIX));
+}
+
+async function registerSiteContentScript(hostname) {
+  if (!(await hasSitePermission(hostname))) {
+    throw new Error(`Persistent website access is not granted for ${hostname}.`);
+  }
+
+  const id = siteContentScriptId(hostname);
+  const registered = await getRegisteredAutoLoginScripts();
+  if (registered.some((script) => script.id === id)) {
+    return;
+  }
+
+  await browserApi.scripting.registerContentScripts([
+    {
+      id,
+      matches: [siteMatchPattern(hostname)],
+      js: ['content.js'],
+      runAt: 'document_start',
+      persistAcrossSessions: true
+    }
+  ]);
+}
+
+async function unregisterSiteContentScript(hostname) {
+  if (!browserApi.scripting?.unregisterContentScripts) {
+    return;
+  }
+
+  const id = siteContentScriptId(hostname);
+  const registered = await getRegisteredAutoLoginScripts();
+  if (registered.some((script) => script.id === id)) {
+    await browserApi.scripting.unregisterContentScripts({ ids: [id] });
+  }
+}
+
+async function removeSitePermission(hostname) {
+  try {
+    await unregisterSiteContentScript(hostname);
+  } catch (error) {
+    console.error(`AutoLogin could not unregister ${hostname}`, error);
+  }
+
+  if (browserApi.permissions?.remove) {
+    try {
+      await browserApi.permissions.remove({ origins: [siteMatchPattern(hostname)] });
+    } catch (error) {
+      console.error(`AutoLogin could not release website access for ${hostname}`, error);
+    }
+  }
+}
+
+async function syncRegisteredContentScripts() {
+  if (!browserApi.scripting?.registerContentScripts) {
+    return;
+  }
+
+  const sites = await getRawSites();
+  const desiredIds = new Set();
+
+  for (const hostname of Object.keys(sites)) {
+    if (await hasSitePermission(hostname)) {
+      desiredIds.add(siteContentScriptId(hostname));
+      await registerSiteContentScript(hostname);
+    }
+  }
+
+  const registered = await getRegisteredAutoLoginScripts();
+  const staleIds = registered.map((script) => script.id).filter((id) => !desiredIds.has(id));
+  if (staleIds.length) {
+    await browserApi.scripting.unregisterContentScripts({ ids: staleIds });
+  }
+}
+
+async function ensureContentScriptInTab(tabId) {
+  if (!tabId || !browserApi.scripting?.executeScript) {
+    return;
+  }
+
+  if (!injectedTabPromises.has(tabId)) {
+    injectedTabPromises.set(
+      tabId,
+      browserApi.scripting
+        .executeScript({ target: { tabId }, files: ['content.js'] })
+        .finally(() => injectedTabPromises.delete(tabId))
+    );
+  }
+
+  await injectedTabPromises.get(tabId);
+}
+
+async function sendContentMessage(tabId, message) {
+  try {
+    return await browserApi.tabs.sendMessage(tabId, message);
+  } catch (_error) {
+    // A registered document_start script may still be finishing its listener
+    // setup. Retry once before injecting through activeTab to avoid duplicates.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+      return await browserApi.tabs.sendMessage(tabId, message);
+    } catch (_retryError) {
+      await ensureContentScriptInTab(tabId);
+      return browserApi.tabs.sendMessage(tabId, message);
+    }
+  }
+}
+
 function getDefaultSiteRule(hostname) {
   return {
     fields: [
@@ -229,10 +371,8 @@ function normalizeSiteRule(hostname, rule) {
     hostname,
     fields,
     loginPagePath: normalizeLoginPagePath(rule.loginPagePath),
-    // Auto-fill and auto-submit are built-in behavior, not user settings;
-    // older stored rules may still carry false here.
     autoFill: true,
-    autoSubmit: true
+    autoSubmit: rule.autoSubmit !== false
   };
 }
 
@@ -276,13 +416,21 @@ async function getSite(hostname) {
 
 async function saveSite(hostname, payload) {
   const rawSites = await getRawSites();
+  const previousSecretRefs = new Set(collectSecretRefs(rawSites[hostname]));
   const normalized = normalizeSiteRule(hostname, {
     ...payload,
     updatedAt: new Date().toISOString()
   });
   rawSites[hostname] = normalized;
   const verifiedSites = await writeSites(rawSites);
-  return verifiedSites[hostname] || null;
+  const saved = verifiedSites[hostname] || null;
+
+  if (saved) {
+    const savedSecretRefs = new Set(collectSecretRefs(saved));
+    await deleteSecretsByRefs([...previousSecretRefs].filter((ref) => !savedSecretRefs.has(ref)));
+  }
+
+  return saved;
 }
 
 async function deleteSite(hostname) {
@@ -300,8 +448,10 @@ async function deleteSite(hostname) {
 }
 
 async function clearAllSites() {
+  const hostnames = Object.keys(await getRawSites());
   await deleteAllSecrets();
   await writeSites({});
+  await Promise.all(hostnames.map((hostname) => removeSitePermission(hostname)));
   const verifiedSites = await getSites();
   return {
     ok: true,
@@ -312,9 +462,11 @@ async function clearAllSites() {
 }
 
 async function clearExtensionData() {
+  const hostnames = Object.keys(await getRawSites());
   await deleteAllSecrets();
   const storage = getStorage();
   await storage.remove(STORAGE_KEYS);
+  await Promise.all(hostnames.map((hostname) => removeSitePermission(hostname)));
   const after = await storage.get(null);
   const remainingKeys = Object.keys(after);
   return {
@@ -393,14 +545,40 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: false, message: 'No hostname provided.' };
         }
 
+        if (!(await hasSitePermission(hostname))) {
+          return {
+            ok: false,
+            message: `Allow persistent website access for ${hostname} before saving credentials.`
+          };
+        }
+
+        await registerSiteContentScript(hostname);
+
         const plainFields = sanitizeFields(message.fields);
         const previousRule = (await getRawSites())[hostname];
-        const saved = await saveSite(hostname, {
-          fields: await protectSecretFields(plainFields, previousRule?.fields),
-          loginPagePath: normalizeLoginPagePath(message.loginPagePath),
-          autoFill: true,
-          autoSubmit: true
-        });
+        let protectedFields;
+        try {
+          protectedFields = await protectSecretFields(plainFields, previousRule?.fields);
+        } catch (error) {
+          if (!previousRule) {
+            await removeSitePermission(hostname);
+          }
+          return { ok: false, message: error?.message || 'The password could not be stored securely.' };
+        }
+
+        let saved;
+        try {
+          saved = await saveSite(hostname, {
+            fields: protectedFields,
+            loginPagePath: normalizeLoginPagePath(message.loginPagePath),
+            autoFill: true,
+            autoSubmit: message.autoSubmit !== false
+          });
+        } catch (error) {
+          const previousRefs = new Set(collectSecretRefs(previousRule));
+          await deleteSecretsByRefs(collectSecretRefs({ fields: protectedFields }).filter((ref) => !previousRefs.has(ref)));
+          throw error;
+        }
 
         await updateToolbarIconForTab(
           message.tabId ? { id: message.tabId } : sender.tab,
@@ -410,7 +588,7 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabId = message.tabId || sender.tab?.id || null;
         if (tabId && saved) {
           try {
-            await browserApi.tabs.sendMessage(tabId, {
+            await sendContentMessage(tabId, {
               type: 'APPLY_SITE_RULE',
               // Send the plaintext values for the immediate fill; storage only
               // keeps the Keychain references.
@@ -459,23 +637,26 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!tabId) {
           return { ok: false, message: 'No active tab.' };
         }
-        return browserApi.tabs.sendMessage(tabId, { type: 'FILL_NOW', payload: message.payload });
+        return sendContentMessage(tabId, { type: 'FILL_NOW', payload: message.payload });
       }
       case 'INVALIDATE_RULE_CACHE': {
         const tabId = await resolveTabId(message, sender);
         if (!tabId) {
           return { ok: false, message: 'No active tab.' };
         }
-        return browserApi.tabs.sendMessage(tabId, { type: 'INVALIDATE_RULE_CACHE' });
+        return sendContentMessage(tabId, { type: 'INVALIDATE_RULE_CACHE' });
       }
       case 'DETECT_LOGIN_FIELDS': {
         const tabId = await resolveTabId(message, sender);
         if (!tabId) {
           return { ok: false, message: 'No active tab.' };
         }
-        return browserApi.tabs.sendMessage(tabId, { type: 'DETECT_LOGIN_FIELDS' });
+        return sendContentMessage(tabId, { type: 'DETECT_LOGIN_FIELDS' });
       }
       case 'GET_SITE_RULE': {
+        if (!isTrustedUiSender(sender)) {
+          return { ok: false, message: 'Not allowed.', rule: null };
+        }
         const hostname = normalizeHostname(message.hostname || '');
         const rule = await getSiteRule(hostname);
         // Only the extension's own pages get secrets resolved for editing.
@@ -483,6 +664,9 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return { ok: true, rule: resolved };
       }
       case 'GET_ALL_SITE_RULES': {
+        if (!isTrustedUiSender(sender)) {
+          return { ok: false, message: 'Not allowed.', rules: {} };
+        }
         const rules = await getAllSiteRules();
         return { ok: true, rules };
       }
@@ -495,6 +679,7 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return { ok: false, message: 'No hostname provided.' };
         }
         const deletionResult = await deleteSite(hostname);
+        await removeSitePermission(hostname);
         return {
           ...deletionResult,
           message: deletionResult.verified ? 'Deleted site rule.' : 'Could not verify deletion.'
@@ -552,4 +737,18 @@ if (browserApi.tabs?.onUpdated) {
   });
 }
 
-migrateStoredData();
+if (browserApi.runtime?.onInstalled) {
+  browserApi.runtime.onInstalled.addListener(() => {
+    syncRegisteredContentScripts().catch((error) => console.error('AutoLogin script registration error', error));
+  });
+}
+
+if (browserApi.runtime?.onStartup) {
+  browserApi.runtime.onStartup.addListener(() => {
+    syncRegisteredContentScripts().catch((error) => console.error('AutoLogin script registration error', error));
+  });
+}
+
+Promise.all([migrateStoredData(), syncRegisteredContentScripts()]).catch((error) => {
+  console.error('AutoLogin startup error', error);
+});

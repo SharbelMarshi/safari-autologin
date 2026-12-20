@@ -1,4 +1,4 @@
-const browserApi = globalThis.browser || globalThis.chrome;
+const browserApi = typeof browser !== 'undefined' ? browser : typeof chrome !== 'undefined' ? chrome : null;
 const siteListEl = document.getElementById('siteList');
 const emptyStateEl = document.getElementById('emptyState');
 const optionsStatusEl = document.getElementById('optionsStatus');
@@ -6,6 +6,7 @@ const editorPanelEl = document.getElementById('editorPanel');
 const editorTitleEl = document.getElementById('editorTitle');
 const editorFieldsEl = document.getElementById('editorFields');
 const editorLoginPathEl = document.getElementById('editorLoginPath');
+const editorAutoSubmitEl = document.getElementById('editorAutoSubmit');
 const editorStatusEl = document.getElementById('editorStatus');
 
 let currentRules = {};
@@ -158,6 +159,7 @@ async function openEditor(hostname) {
   currentFields = normalizeFields(rule.fields, rule);
   editorTitleEl.textContent = hostname;
   editorLoginPathEl.value = rule.loginPagePath || '';
+  editorAutoSubmitEl.checked = rule.autoSubmit !== false;
   setEditorStatus('', false);
   renderEditorFields();
   editorPanelEl.classList.remove('hidden');
@@ -213,14 +215,28 @@ async function saveEditorRule() {
     return;
   }
 
-  const response = await browserApi.runtime.sendMessage({
-    type: 'SAVE_SITE_RULE',
-    hostname: currentHostname,
-    fields: collectFields(),
-    loginPagePath: editorLoginPathEl.value.trim()
-  });
+  try {
+    const permissionGranted = await browserApi.permissions.request({
+      origins: [`*://${currentHostname}/*`]
+    });
 
-  setEditorStatus(response?.ok ? 'Saved just now.' : response?.message || 'Unable to save.', !response?.ok);
+    if (!permissionGranted) {
+      setEditorStatus(`Persistent website access is required for ${currentHostname}.`, true);
+      return;
+    }
+
+    const response = await browserApi.runtime.sendMessage({
+      type: 'SAVE_SITE_RULE',
+      hostname: currentHostname,
+      fields: collectFields(),
+      loginPagePath: editorLoginPathEl.value.trim(),
+      autoSubmit: editorAutoSubmitEl.checked
+    });
+
+    setEditorStatus(response?.ok ? 'Saved just now.' : response?.message || 'Unable to save.', !response?.ok);
+  } catch (error) {
+    setEditorStatus(`Unable to save: ${error?.message || error}`, true);
+  }
 }
 
 async function deleteEditorRule() {

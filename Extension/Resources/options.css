@@ -331,6 +331,35 @@ button.confirming:active {
   font-size: 11px;
 }
 
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 16px;
+  cursor: pointer;
+}
+
+.setting-row span {
+  display: grid;
+  gap: 4px;
+}
+
+.setting-row strong {
+  font-size: 14px;
+}
+
+.setting-row small {
+  color: var(--muted, #666);
+  font-size: 12px;
+}
+
+.setting-row input[type='checkbox'] {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+}
+
 .rule-actions {
   display: flex;
   gap: 8px;

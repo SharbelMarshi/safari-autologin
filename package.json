@@ -1,0 +1,8 @@
+{
+  "name": "autologin-safari-extension",
+  "private": true,
+  "version": "0.1.4",
+  "scripts": {
+    "test": "node --test Tests/*.test.cjs"
+  }
+}
