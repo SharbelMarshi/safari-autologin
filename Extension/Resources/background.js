@@ -11,6 +11,8 @@ const STORAGE_KEYS = [STORAGE_KEY, SCHEMA_VERSION_KEY];
 const NATIVE_APP_ID = 'Sharbel.AutoLogin.Extension';
 const CONTENT_SCRIPT_ID_PREFIX = 'autologin_site_';
 const injectedTabPromises = new Map();
+const refreshApplyTimers = new Map();
+const REFRESH_APPLY_RETRY_DELAYS = [250, 750, 1500, 3000, 6000, 10000];
 const ICON_ACTIVE = {
   18: 'images/toolbar-icon-18.png',
   36: 'images/toolbar-icon-36.png',
@@ -207,28 +209,6 @@ async function getRegisteredAutoLoginScripts() {
   return scripts.filter((script) => script.id?.startsWith(CONTENT_SCRIPT_ID_PREFIX));
 }
 
-async function registerSiteContentScript(hostname) {
-  if (!(await hasSitePermission(hostname))) {
-    throw new Error(`Persistent website access is not granted for ${hostname}.`);
-  }
-
-  const id = siteContentScriptId(hostname);
-  const registered = await getRegisteredAutoLoginScripts();
-  if (registered.some((script) => script.id === id)) {
-    return;
-  }
-
-  await browserApi.scripting.registerContentScripts([
-    {
-      id,
-      matches: [siteMatchPattern(hostname)],
-      js: ['content.js'],
-      runAt: 'document_start',
-      persistAcrossSessions: true
-    }
-  ]);
-}
-
 async function unregisterSiteContentScript(hostname) {
   if (!browserApi.scripting?.unregisterContentScripts) {
     return;
@@ -247,35 +227,21 @@ async function removeSitePermission(hostname) {
   } catch (error) {
     console.error(`AutoLogin could not unregister ${hostname}`, error);
   }
-
-  if (browserApi.permissions?.remove) {
-    try {
-      await browserApi.permissions.remove({ origins: [siteMatchPattern(hostname)] });
-    } catch (error) {
-      console.error(`AutoLogin could not release website access for ${hostname}`, error);
-    }
-  }
 }
 
 async function syncRegisteredContentScripts() {
-  if (!browserApi.scripting?.registerContentScripts) {
+  if (!browserApi.scripting?.unregisterContentScripts) {
     return;
   }
 
-  const sites = await getRawSites();
-  const desiredIds = new Set();
-
-  for (const hostname of Object.keys(sites)) {
-    if (await hasSitePermission(hostname)) {
-      desiredIds.add(siteContentScriptId(hostname));
-      await registerSiteContentScript(hostname);
-    }
-  }
-
+  // Version 0.1.4 briefly used dynamic registrations. Safari could retain
+  // those alongside the manifest script, causing duplicate injections. The
+  // manifest content script is more reliable on refresh and remains gated by
+  // Safari's website-access choice.
   const registered = await getRegisteredAutoLoginScripts();
-  const staleIds = registered.map((script) => script.id).filter((id) => !desiredIds.has(id));
-  if (staleIds.length) {
-    await browserApi.scripting.unregisterContentScripts({ ids: staleIds });
+  const ids = registered.map((script) => script.id);
+  if (ids.length) {
+    await browserApi.scripting.unregisterContentScripts({ ids });
   }
 }
 
@@ -300,8 +266,8 @@ async function sendContentMessage(tabId, message) {
   try {
     return await browserApi.tabs.sendMessage(tabId, message);
   } catch (_error) {
-    // A registered document_start script may still be finishing its listener
-    // setup. Retry once before injecting through activeTab to avoid duplicates.
+    // The document_start script may still be finishing its listener setup.
+    // Retry once before a fallback injection to avoid duplicates.
     await new Promise((resolve) => setTimeout(resolve, 50));
     try {
       return await browserApi.tabs.sendMessage(tabId, message);
@@ -309,6 +275,105 @@ async function sendContentMessage(tabId, message) {
       await ensureContentScriptInTab(tabId);
       return browserApi.tabs.sendMessage(tabId, message);
     }
+  }
+}
+
+async function ensureAutoLoginLoadedForTab(tab) {
+  const hostname = tryGetHostname(tab?.url || '');
+  if (!tab?.id || !hostname || !(await hostnameHasSavedRule(hostname))) {
+    return;
+  }
+
+  let contentReady = false;
+  try {
+    const response = await browserApi.tabs.sendMessage(tab.id, { type: 'PING_AUTOLOGIN' });
+    if (response?.ok) {
+      contentReady = true;
+    }
+  } catch (_error) {
+    // Safari occasionally skips a manifest content script after an extension
+    // update. Host permission is persistent, so explicitly inject the same
+    // guarded script; its boot path performs the normal automatic fill.
+  }
+
+  if (!contentReady) {
+    try {
+      await ensureContentScriptInTab(tab.id);
+    } catch (error) {
+      console.error(`AutoLogin could not load on ${hostname}`, error);
+      return;
+    }
+  }
+
+  await applySavedRuleAfterRefresh(tab, hostname, 0);
+}
+
+function clearRefreshApplyTimer(tabId) {
+  const timer = refreshApplyTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    refreshApplyTimers.delete(tabId);
+  }
+}
+
+function ruleStillHasUnresolvedSecrets(rule) {
+  return Boolean(rule?.fields?.some((field) => field.secretRef && !field.value));
+}
+
+async function applySavedRuleAfterRefresh(tab, hostname, attempt) {
+  try {
+    const liveTab = await browserApi.tabs.get(tab.id);
+    if (tryGetHostname(liveTab?.url || '') !== hostname) {
+      clearRefreshApplyTimer(tab.id);
+      return;
+    }
+    tab = liveTab;
+  } catch (_error) {
+    clearRefreshApplyTimer(tab.id);
+    return;
+  }
+
+  const rule = await getSiteRule(hostname);
+  if (!rule) {
+    clearRefreshApplyTimer(tab.id);
+    return;
+  }
+
+  const savedPath = normalizeLoginPagePath(rule.loginPagePath);
+  if (savedPath) {
+    try {
+      if (new URL(tab.url).pathname !== (savedPath.startsWith('/') ? savedPath : `/${savedPath}`)) {
+        clearRefreshApplyTimer(tab.id);
+        return;
+      }
+    } catch (_error) {
+      return;
+    }
+  }
+
+  const resolvedRule = await resolveRuleSecretsForUi(rule);
+  if (ruleStillHasUnresolvedSecrets(resolvedRule)) {
+    const delay = REFRESH_APPLY_RETRY_DELAYS[attempt];
+    if (delay !== undefined) {
+      clearRefreshApplyTimer(tab.id);
+      refreshApplyTimers.set(
+        tab.id,
+        setTimeout(() => {
+          refreshApplyTimers.delete(tab.id);
+          applySavedRuleAfterRefresh(tab, hostname, attempt + 1).catch((error) => {
+            console.error(`AutoLogin refresh retry failed on ${hostname}`, error);
+          });
+        }, delay)
+      );
+    }
+    return;
+  }
+
+  clearRefreshApplyTimer(tab.id);
+  try {
+    await sendContentMessage(tab.id, { type: 'APPLY_SITE_RULE', payload: resolvedRule });
+  } catch (error) {
+    console.error(`AutoLogin could not apply the saved rule on ${hostname}`, error);
   }
 }
 
@@ -552,8 +617,6 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
           };
         }
 
-        await registerSiteContentScript(hostname);
-
         const plainFields = sanitizeFields(message.fields);
         const previousRule = (await getRawSites())[hostname];
         let protectedFields;
@@ -619,18 +682,36 @@ browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
         let allowedRefs = requestedRefs;
         if (!isTrustedUiSender(sender)) {
           // Content scripts only get the secrets saved for their own hostname.
-          const senderHostname = tryGetHostname(sender.tab?.url || sender.url || '');
-          if (!senderHostname) {
-            return { ok: false, values: {} };
+          // Safari may omit sender.tab.url for an automatically injected
+          // content script even when website access is granted. In that case,
+          // use the hostname supplied by our isolated content script. Web page
+          // JavaScript cannot call this extension-only runtime API.
+          const claimedHostname = normalizeHostname(message.hostname || '');
+          const senderHostname = tryGetHostname(sender.tab?.url || sender.url || sender.origin || '');
+          if (!claimedHostname || (senderHostname && senderHostname !== claimedHostname)) {
+            return {
+              ok: false,
+              values: {},
+              reason: `the page reported "${claimedHostname}" but the tab is on "${senderHostname}"`
+            };
           }
 
           const rawSites = await getRawSites();
-          const ruleRefs = new Set(collectSecretRefs(rawSites[senderHostname]));
+          const ruleRefs = new Set(collectSecretRefs(rawSites[senderHostname || claimedHostname]));
           allowedRefs = requestedRefs.filter((ref) => ruleRefs.has(ref));
         }
 
-        const values = await resolveSecrets(allowedRefs);
-        return { ok: true, values };
+        // Report where a lookup failed so the content script can explain an
+        // unfilled page instead of giving up silently.
+        const native = allowedRefs.length
+          ? await nativeRequest({ action: 'get-secrets', ids: allowedRefs })
+          : { values: {} };
+        return {
+          ok: true,
+          values: native?.values || {},
+          native: native ? 'ok' : 'unavailable',
+          unknownRefs: requestedRefs.length - allowedRefs.length
+        };
       }
       case 'FILL_NOW': {
         const tabId = await resolveTabId(message, sender);
@@ -733,6 +814,10 @@ if (browserApi.tabs?.onUpdated) {
   browserApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.url || changeInfo.status === 'complete') {
       updateToolbarIconForTab(tab);
+    }
+
+    if (changeInfo.status === 'complete') {
+      ensureAutoLoginLoadedForTab({ ...tab, id: tabId });
     }
   });
 }

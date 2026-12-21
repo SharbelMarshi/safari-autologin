@@ -1,8 +1,8 @@
 (() => {
 'use strict';
 
-// Safari can race a dynamically registered document_start script with an
-// activeTab injection from the popup. Keep a page-global sentinel and put all
+// Safari can race a manifest document_start script with a fallback injection
+// from the popup. Keep a page-global sentinel and put all
 // lexical declarations inside this function so a second execution is a safe
 // no-op instead of a duplicate-variable SyntaxError.
 if (globalThis.__autoLoginContentLoaded) {
@@ -11,8 +11,8 @@ if (globalThis.__autoLoginContentLoaded) {
 globalThis.__autoLoginContentLoaded = true;
 
 const browserApi = typeof browser !== 'undefined' ? browser : typeof chrome !== 'undefined' ? chrome : null;
-const MAX_AUTOFILL_ATTEMPTS = 4;
-const AUTOFILL_RETRY_DELAYS = [120, 400, 1200];
+const MAX_AUTOFILL_ATTEMPTS = 7;
+const AUTOFILL_RETRY_DELAYS = [250, 750, 1500, 3000, 6000, 10000];
 const MAX_DETECTED_FIELDS = 12;
 
 let cachedHostname = '';
@@ -24,6 +24,31 @@ let mutationObserver = null;
 let observerTimer = null;
 let retryTimers = [];
 let lastAutoFillLocation = '';
+
+// --- Diagnostics -------------------------------------------------------------
+// Every reason an automatic fill can be skipped used to be silent. Keep the most
+// recent outcome so the popup can say why this page was (or was not) filled.
+const SECRET_LOOKUP_TIMEOUT_MS = 5000;
+const bootInfo = {
+  readyState: typeof document !== 'undefined' ? document.readyState || '' : '',
+  msAfterNavigation: typeof performance !== 'undefined' ? Math.round(performance.now()) : -1
+};
+let lastSecretLookup = '';
+let lastStorageError = '';
+let autoFillStatus = { code: 'idle', detail: 'No automatic attempt has run on this page yet.', attempts: 0 };
+
+function setAutoFillStatus(code, detail) {
+  autoFillStatus = { code, detail, attempts: autofillAttemptCount, at: Date.now() };
+}
+
+function getAutoFillDiagnostics() {
+  return {
+    ...autoFillStatus,
+    boot: bootInfo,
+    hostname: window.location.hostname,
+    path: window.location.pathname
+  };
+}
 
 function getLocationKey() {
   return window.location.href;
@@ -570,31 +595,38 @@ function ruleHasPasswordValue(rule) {
   return Boolean(rule?.fields?.some((field) => field.type === 'password' && (field.value || field.secretRef)));
 }
 
-function shouldAttemptAutoFill(rule) {
+function getAutoFillSkipReason(rule) {
   if (ruleHasPasswordValue(rule) && !isSecureContextForPasswords()) {
-    return false;
+    return 'This page is plain HTTP, so the saved password is not filled.';
   }
 
   const savedLoginPagePath = normalizePathname(rule?.loginPagePath);
-  if (savedLoginPagePath && normalizePathname(window.location.pathname) !== savedLoginPagePath) {
-    return false;
+  const currentPath = normalizePathname(window.location.pathname);
+  if (savedLoginPagePath && currentPath !== savedLoginPagePath) {
+    return `This page's path (${currentPath}) is not the login page path saved for this site (${savedLoginPagePath}).`;
   }
 
   if (savedLoginPagePath) {
     // The user pinned this path, so only hard DOM signals (a registration or
     // password-change form) may still veto the fill.
-    return !formHasRegistrationSignals(findAutofillTargetForm());
+    return formHasRegistrationSignals(findAutofillTargetForm())
+      ? 'The form looks like a sign-up or password-change form (two password fields or autocomplete="new-password").'
+      : '';
   }
 
   if (formLooksLikeRegistrationOrReset(findAutofillTargetForm())) {
-    return false;
+    return 'The form or its URL looks like a sign-up or password-reset page.';
   }
 
-  if (hasVisibleLoginFields()) {
-    return true;
+  if (hasVisibleLoginFields() || pageLooksLikeLoginPage()) {
+    return '';
   }
 
-  return pageLooksLikeLoginPage();
+  return 'No visible username and password fields were found on this page.';
+}
+
+function shouldAttemptAutoFill(rule) {
+  return !getAutoFillSkipReason(rule);
 }
 
 function normalizeIncomingFields(payload) {
@@ -786,6 +818,15 @@ function beginAutoFillForCurrentPage() {
   }
 
   getCachedRule(window.location.hostname).then((rule) => {
+    if (!rule) {
+      setAutoFillStatus(
+        'no-rule',
+        lastStorageError
+          ? `Saved sites could not be read from extension storage: ${lastStorageError}`
+          : `No saved rule for ${window.location.hostname}.`
+      );
+    }
+
     if (!rule?.autoFill || autofillStopped) {
       return;
     }
@@ -857,6 +898,11 @@ function tryAutoFill(rule, options = {}) {
       }
     }
 
+    setAutoFillStatus(
+      'password-unavailable',
+      lastSecretLookup || 'The saved password could not be loaded from the macOS Keychain.'
+    );
+
     return {
       attempted: true,
       success: false,
@@ -865,7 +911,9 @@ function tryAutoFill(rule, options = {}) {
     };
   }
 
-  if (!manual && !shouldAttemptAutoFill(rule)) {
+  const skipReason = manual ? '' : getAutoFillSkipReason(rule);
+  if (skipReason) {
+    setAutoFillStatus('skipped', skipReason);
     return { attempted: false, success: false, skipped: true };
   }
 
@@ -885,6 +933,11 @@ function tryAutoFill(rule, options = {}) {
   } else if (success) {
     stopAutoFill();
   }
+
+  setAutoFillStatus(
+    success ? 'filled' : 'not-filled',
+    `${result.message} (${result.matchedFields} of ${result.totalFields} saved fields matched)`
+  );
 
   return { attempted: true, success, result };
 }
@@ -926,6 +979,61 @@ function ruleNeedsSecretResolution(rule) {
   return Boolean(rule?.fields?.some((field) => field.secretRef && !field.value));
 }
 
+function requestSecretsFromBackground(refs) {
+  const request = browserApi.runtime.sendMessage({
+    type: 'RESOLVE_SECRETS',
+    hostname: window.location.hostname.toLowerCase().trim(),
+    refs
+  });
+
+  if (typeof setTimeout !== 'function') {
+    return request;
+  }
+
+  // Safari can leave a message to a sleeping background script unanswered
+  // forever. Without a deadline that would freeze every later retry too.
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve({ timedOut: true }), SECRET_LOOKUP_TIMEOUT_MS);
+    request.then(
+      (response) => {
+        clearTimeout(timer);
+        resolve(response);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+function describeSecretLookup(response, refs) {
+  if (!response) {
+    return 'The background script gave no answer to the password request (it was not running and did not wake up).';
+  }
+
+  if (response.timedOut) {
+    return `The background script did not answer the password request within ${SECRET_LOOKUP_TIMEOUT_MS / 1000} seconds.`;
+  }
+
+  if (!response.ok) {
+    return `The background script refused the password request${response.reason ? `: ${response.reason}` : '.'}`;
+  }
+
+  if (response.native === 'unavailable') {
+    return 'The background script could not reach the native app that reads the macOS Keychain.';
+  }
+
+  const values = response.values || {};
+  if (refs.some((ref) => !values[ref])) {
+    return response.unknownRefs
+      ? 'The saved rule changed while the password was being loaded.'
+      : 'The macOS Keychain returned no password for this site (the entry is missing or this build cannot read it).';
+  }
+
+  return '';
+}
+
 async function resolveRuleSecrets(rule) {
   if (!ruleNeedsSecretResolution(rule)) {
     return rule;
@@ -933,7 +1041,8 @@ async function resolveRuleSecrets(rule) {
 
   try {
     const refs = rule.fields.filter((field) => field.secretRef && !field.value).map((field) => field.secretRef);
-    const response = await browserApi.runtime.sendMessage({ type: 'RESOLVE_SECRETS', refs });
+    const response = await requestSecretsFromBackground(refs);
+    lastSecretLookup = describeSecretLookup(response, refs);
     const values = response?.values || {};
     return {
       ...rule,
@@ -941,7 +1050,8 @@ async function resolveRuleSecrets(rule) {
         field.secretRef && !field.value ? { ...field, value: values[field.secretRef] || '' } : field
       )
     };
-  } catch (_error) {
+  } catch (error) {
+    lastSecretLookup = `The password request to the background script failed: ${error?.message || error}`;
     return rule;
   }
 }
@@ -952,7 +1062,10 @@ function loadRuleFromStorage(hostname) {
     .get('sites')
     .then((result) => normalizeStoredRule(normalized, (result.sites || {})[normalized] || null))
     .then((rule) => (rule?.autoFill ? resolveRuleSecrets(rule) : rule))
-    .catch(() => null);
+    .catch((error) => {
+      lastStorageError = String(error?.message || error);
+      return null;
+    });
 }
 
 function invalidateRuleCache() {
@@ -1058,8 +1171,12 @@ function scheduleRetryAttempts() {
 }
 
 browserApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'PING_AUTOLOGIN') {
+    sendResponse({ ok: true, hostname: window.location.hostname });
+    return true;
+  }
   if (message?.type === 'DETECT_LOGIN_FIELDS') {
-    sendResponse({ ok: true, fields: detectLoginFields() });
+    sendResponse({ ok: true, fields: detectLoginFields(), autoFillStatus: getAutoFillDiagnostics() });
     return true;
   }
   if (message?.type === 'FILL_NOW') {
@@ -1144,6 +1261,7 @@ if (globalThis.__AUTOLOGIN_TEST_MODE__) {
     getCachedRule,
     looksLikeOtpField,
     onLocationMaybeChanged,
+    getAutoFillDiagnostics,
     getAutoFillState: () => ({ autofillAttemptCount, autofillStopped, lastAutoFillLocation }),
     setAutoFillState: (state) => {
       autofillAttemptCount = state.autofillAttemptCount;

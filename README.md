@@ -48,12 +48,12 @@ Password autofill is refused on plain-HTTP pages and on registration or password
 
 1. Open `AutoLogin.xcodeproj` in Xcode and build the project (**Cmd+R**)
 2. In Safari, go to **Settings → Extensions** and enable **AutoLogin**
-3. Open the toolbar popup on a login page. When you save, grant persistent access to that website so AutoLogin can run after refreshes
+3. In Safari's AutoLogin website-access menu, choose **Always Allow** for the login website (or all websites), then save the credentials from the toolbar popup
 4. Click the toolbar icon on a login page, enter your credentials, and tap **Save Credentials**
 
 ## Privacy
 
-Site rules stay in `browser.storage.local` on your Mac; passwords live in the macOS Keychain, keyed by opaque ids. If Keychain storage is unavailable, saving fails instead of falling back to plaintext. AutoLogin requests persistent page access only for hostnames with saved rules and releases it when a rule is deleted. It does not sync, upload, or share your data. (The companion app keeps the sandbox network-client entitlement only because WKWebView requires it to render the onboarding page.)
+Site rules stay in `browser.storage.local` on your Mac; passwords live in the macOS Keychain, keyed by opaque ids. If Keychain storage is unavailable, saving fails instead of falling back to plaintext. Safari keeps you in control of which websites AutoLogin may access through its Extensions settings. AutoLogin does not sync, upload, or share your data. (The companion app keeps the sandbox network-client entitlement only because WKWebView requires it to render the onboarding page.)
 
 ## Tests
 

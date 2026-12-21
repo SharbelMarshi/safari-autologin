@@ -11,6 +11,7 @@
       <section class="popup-shell">
         <h1>AUTOLOGIN</h1>
         <p id="popupContext" class="field-help"></p>
+        <p id="autoFillStatus" class="field-help hidden" aria-live="polite"></p>
 
         <div class="popup-divider"></div>
 
@@ -22,15 +23,10 @@
         <label class="setting-row" for="autoSubmit">
           <span>
             <strong>Submit automatically</strong>
-            <small>Turn this off to review the filled form before signing in.</small>
+            <small>Fills automatically when you visit this site's login page</small>
           </span>
           <input id="autoSubmit" type="checkbox" checked />
         </label>
-
-        <div class="popup-divider"></div>
-
-        <p class="field-help">Fills automatically when you visit this site's login page.</p>
-
         <div class="actions">
           <button id="save">Save Credentials</button>
         </div>

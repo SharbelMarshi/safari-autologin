@@ -216,12 +216,13 @@ async function saveEditorRule() {
   }
 
   try {
-    const permissionGranted = await browserApi.permissions.request({
-      origins: [`*://${currentHostname}/*`]
-    });
+    const permissionRequest = { origins: [`*://${currentHostname}/*`] };
+    const permissionGranted =
+      (await browserApi.permissions.contains(permissionRequest)) ||
+      Boolean(await browserApi.permissions.request?.(permissionRequest));
 
     if (!permissionGranted) {
-      setEditorStatus(`Persistent website access is required for ${currentHostname}.`, true);
+      setEditorStatus(`Choose Always Allow for ${currentHostname} in Safari's AutoLogin website-access settings.`, true);
       return;
     }
 

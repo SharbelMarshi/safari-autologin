@@ -6,11 +6,14 @@ const saveButton = document.getElementById('save');
 const popupContextEl = document.getElementById('popupContext');
 const popupStatusEl = document.getElementById('popupStatus');
 const autoSubmitInput = document.getElementById('autoSubmit');
+const autoFillStatusEl = document.getElementById('autoFillStatus');
 
 let currentFields = [];
 let currentRule = null;
 let currentContextPromise = null;
 let detectedFieldsPromise = null;
+let autoFillDiagnostics = null;
+let contentScriptReachable = false;
 
 function setPopupStatus(message, isError = false) {
   popupStatusEl.textContent = message;
@@ -68,7 +71,11 @@ async function detectSiteFields() {
   if (!detectedFieldsPromise) {
     detectedFieldsPromise = getCurrentHostInfo()
       .then(({ tabId }) => browserApi.runtime.sendMessage({ type: 'DETECT_LOGIN_FIELDS', tabId }))
-      .then((response) => (response?.ok ? response.fields || [] : []))
+      .then((response) => {
+        contentScriptReachable = Boolean(response?.ok);
+        autoFillDiagnostics = response?.autoFillStatus || null;
+        return response?.ok ? response.fields || [] : [];
+      })
       .catch(() => []);
   }
 
@@ -148,11 +155,20 @@ function siteMatchPattern(hostname) {
 }
 
 async function requestPersistentSiteAccess(hostname) {
-  if (!browserApi.permissions?.request) {
+  if (!browserApi.permissions?.contains) {
     return false;
   }
 
-  return browserApi.permissions.request({ origins: [siteMatchPattern(hostname)] });
+  const request = { origins: [siteMatchPattern(hostname)] };
+  if (await browserApi.permissions.contains(request)) {
+    return true;
+  }
+
+  try {
+    return Boolean(await browserApi.permissions.request?.(request));
+  } catch (_error) {
+    return false;
+  }
 }
 
 function createRevealButton(input) {
@@ -249,12 +265,46 @@ function renderContext(hostname, loginPagePath) {
   popupContextEl.textContent = loginPagePath ? `${hostname} · fills only ${loginPagePath}` : hostname;
 }
 
+// Explains, for a site that already has saved credentials, what the last
+// automatic attempt on this page did — so a page that was not filled is never
+// a silent mystery.
+function describeAutoFillStatus() {
+  if (!contentScriptReachable) {
+    return 'AutoLogin could not run on this page. In Safari, set website access for this site to Always Allow.';
+  }
+
+  if (!autoFillDiagnostics) {
+    return '';
+  }
+
+  const parts = [`Last automatic attempt: ${autoFillDiagnostics.detail}`];
+  const boot = autoFillDiagnostics.boot || {};
+  if (boot.readyState && boot.readyState !== 'loading' && boot.msAfterNavigation > 3000) {
+    parts.push(
+      `AutoLogin was loaded into this page ${Math.round(boot.msAfterNavigation / 1000)} s after it opened, not while it was loading. If you reloaded the page after the last build, Safari is not injecting it automatically — check that website access is Always Allow.`
+    );
+  }
+
+  return parts.join(' ');
+}
+
+function renderAutoFillStatus() {
+  if (!autoFillStatusEl) {
+    return;
+  }
+
+  const message = currentRule ? describeAutoFillStatus() : '';
+  autoFillStatusEl.textContent = message;
+  autoFillStatusEl.classList.toggle('hidden', !message);
+}
+
 async function populateFromRule(hostname) {
   const [rule, detectedFields] = await Promise.all([loadRule(hostname), detectSiteFields()]);
   currentRule = rule;
   currentFields = mergeDetectedFields(detectedFields, rule?.fields);
   autoSubmitInput.checked = rule?.autoSubmit !== false;
   renderContext(hostname, rule?.loginPagePath || '');
+  renderAutoFillStatus();
   renderFields();
 }
 
@@ -279,7 +329,7 @@ async function saveRule() {
 
     const permissionGranted = await requestPersistentSiteAccess(hostname);
     if (!permissionGranted) {
-      setPopupStatus(`AutoLogin needs persistent access to ${hostname} to work after a refresh.`, true);
+      setPopupStatus(`In Safari's AutoLogin website-access menu, choose Always Allow for ${hostname}, then reopen the popup.`, true);
       saveButton.disabled = false;
       return;
     }
